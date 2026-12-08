@@ -1,0 +1,163 @@
+name: "Seal Build spring-boot-autoconfigure"
+# Upstream builds on Concourse (ci/scripts/build-project.sh: ./gradlew build
+# publishAllPublicationsToDeploymentRepository); it ships no GitHub Actions
+# workflow that builds or tests. This workflow mirrors that build, scoped to
+# the spring-boot-autoconfigure module: the module jar plus its full test
+# suite (Testcontainers integration tests included). Lint/format gates
+# (checkstyle, checkFormat, nohttp) are not run.
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Gradle test selector, e.g. :spring-boot-project:spring-boot-autoconfigure:test --tests FooTests"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    name: "Build and test spring-boot-autoconfigure (Java 8)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      CI: "true"
+      # Testcontainers 1.16.2 cannot start Ryuk / run its alpine startup checks
+      # against the runner's current Docker engine; without these every
+      # @Testcontainers(disabledWithoutDocker = true) class silently skips.
+      TESTCONTAINERS_RYUK_DISABLED: "true"
+      TESTCONTAINERS_CHECKS_DISABLE: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+          cache: gradle
+      - name: Allow the Testcontainers 1.16 Docker API version
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Docker 29 raised its minimum API version to 1.44; Testcontainers 1.16
+          # negotiates an older one. Lower the daemon minimum so the container
+          # tests run instead of skipping.
+          sudo mkdir -p /etc/systemd/system/docker.service.d
+          printf '[Service]\nEnvironment=DOCKER_MIN_API_VERSION=1.24\n' | sudo tee /etc/systemd/system/docker.service.d/min-api.conf
+          sudo systemctl daemon-reload
+          sudo systemctl restart docker
+          docker version
+      - name: Route around repo.spring.io (now requires authentication)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # repo.spring.io/release returns 401; the ge.conventions plugin is only
+          # needed for publishing build scans to ge.spring.io.
+          perl -0pi -e "s/\s*maven \{\s*url 'https:\/\/repo\.spring\.io\/release'\s*\}//" settings.gradle
+          perl -0pi -e 's/\s*id "io\.spring\.ge\.conventions" version "0\.0\.9"//' settings.gradle
+          # grolifant (via asciidoctor-gradle-jvm) is not on Central / plugin portal
+          perl -0pi -e 's|maven \{ url "https://repo\.spring\.io/release" \}|maven { url "https://repo.gradle.org/gradle/libs-releases"; content { includeGroup "org.ysb33r.gradle" } }|' buildSrc/build.gradle
+          git diff --stat
+      - name: Hide the Azure instance-metadata endpoint from Hazelcast discovery
+        shell: bash
+        run: |
+          set -euo pipefail
+          # GitHub-hosted runners are Azure VMs. Hazelcast 5.1 discovery
+          # auto-detection finds the Azure metadata service and switches both the
+          # test member and the test clients to Azure discovery, which returns no
+          # addresses, so HazelcastAutoConfigurationClientTests retries forever
+          # ("addresses tried: []"). Upstream's CI is not on Azure; blocking the
+          # endpoint restores Hazelcast's default localhost behaviour.
+          sudo iptables -I OUTPUT -d 169.254.169.254 -j REJECT
+          if curl -s -m 5 -H Metadata:true "http://169.254.169.254/metadata/instance?api-version=2020-06-01" > /dev/null; then
+            echo "metadata endpoint still reachable"; exit 1
+          fi
+          echo "Azure metadata endpoint blocked"
+      - name: Install test-result reporter
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/seal-test-results.gradle" <<'EOF'
+          allprojects { p ->
+              tasks.withType(Test).configureEach { t ->
+                  def sealSkipped = []
+                  t.outputs.upToDateWhen { false }
+                  t.outputs.cacheIf { false }
+                  t.filter.failOnNoMatchingTests = false
+                  if (p.findProperty('sealFiltered')) {
+                      // scoped diagnostic runs only: show test output and turn hangs into failures
+                      t.testLogging.showStandardStreams = true
+                      t.systemProperty 'junit.jupiter.execution.timeout.default', '2m'
+                  }
+                  t.afterTest { desc, result ->
+                      if (result.resultType == TestResult.ResultType.FAILURE) {
+                          println "FAILED TEST: ${desc.className}#${desc.name} (${t.path})"
+                      } else if (result.resultType == TestResult.ResultType.SKIPPED) {
+                          def reason = result.exception?.message
+                          if (!reason) {
+                              // JUnit 5 @Disabled carries no exception; resolve the annotation from source
+                              def src = p.file("src/test/java/" + (desc.className ?: '').replace('.', '/') + ".java")
+                              if (src.exists()) {
+                                  def lines = src.readLines()
+                                  def method = (desc.name ?: '').replaceAll(/\(.*$/, '')
+                                  def idx = lines.findIndexOf { it =~ /void\s+${java.util.regex.Pattern.quote(method)}\s*\(/ }
+                                  if (idx > 0) {
+                                      for (int i = idx - 1; i >= 0 && i >= idx - 6; i--) {
+                                          if (lines[i].contains('@Disabled') || lines[i].contains('@EnabledOn') || lines[i].contains('@DisabledOn')) { reason = "source annotation " + lines[i].trim() + " at " + src.name + ":" + (i + 1); break }
+                                      }
+                                  }
+                                  if (!reason) {
+                                      def cls = lines.findAll { it =~ /^@(Disabled|EnabledOn|DisabledOn|Testcontainers)/ }
+                                      if (cls) { reason = "class annotation " + cls.join(' ') + " in " + src.name }
+                                  }
+                              }
+                          }
+                          sealSkipped << "SKIPPED TEST: ${desc.className}#${desc.name} (${t.path}) -- reason: ${reason ?: 'disabled or assumption not met'}"
+                      }
+                  }
+                  t.afterSuite { desc, result ->
+                      if (desc.className != null && desc.parent != null && desc.parent.parent != null && desc.parent.parent.parent == null) {
+                          println "CLASS DONE: ${desc.className} tests=${result.testCount} passed=${result.successfulTestCount} failed=${result.failedTestCount} skipped=${result.skippedTestCount} time=${(result.endTime - result.startTime) / 1000}s"
+                      }
+                      if (desc.parent == null) {
+                          println "SKIP REPORT ${t.path}: ${sealSkipped.size()} skipped test(s)"
+                          sealSkipped.each { println it }
+                          println "TEST SUMMARY ${t.path}: Tests: ${result.testCount}, passed: ${result.successfulTestCount}, failed: ${result.failedTestCount}, skipped: ${result.skippedTestCount}, result: ${result.resultType}"
+                      }
+                  }
+              }
+          }
+          EOF
+      - name: Build and test
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Watchdog: if the suite is still running after 30 min, print the test
+          # worker's stack and the running containers so a hang names its test.
+          (
+            set +e
+            sleep 1800
+            while true; do
+              echo "=== WATCHDOG $(date -u) ==="
+              docker ps -a
+              for pid in $(jps -l | awk '/GradleWorkerMain/{print $1}'); do
+                jstack "$pid" | awk '/^"Test worker"/{p=1} p&&/^$/{p=0} p'
+              done
+              sleep 300
+            done
+          ) &
+          WATCHDOG_PID=$!
+          trap 'kill "$WATCHDOG_PID" 2>/dev/null' EXIT
+          GRADLE="./gradlew -Dorg.gradle.internal.launcher.welcomeMessageEnabled=false --no-daemon --no-build-cache --max-workers=4 --console=plain -I $RUNNER_TEMP/seal-test-results.gradle"
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            $GRADLE -PsealFiltered=true :spring-boot-project:spring-boot-autoconfigure:jar ${{ inputs.test-filter }}
+          else
+            $GRADLE :spring-boot-project:spring-boot-autoconfigure:jar :spring-boot-project:spring-boot-autoconfigure:test
+          fi
+      - name: Restore the Azure instance-metadata endpoint
+        if: always()
+        shell: bash
+        run: sudo iptables -D OUTPUT -d 169.254.169.254 -j REJECT
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: spring-boot-autoconfigure
+          path: spring-boot-project/spring-boot-autoconfigure/build/libs/spring-boot-autoconfigure-2.7.0.jar
+          if-no-files-found: error
